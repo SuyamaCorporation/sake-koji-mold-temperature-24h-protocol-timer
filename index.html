@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>麹菌 温度管理 酒造りプロトコル タイマー</title>
+<script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-gray-950 text-white min-h-screen p-4">
+<h1 class="text-lg font-bold text-center text-yellow-300 mt-2 mb-1">麹菌 温度管理タイマー</h1>
+<p class="text-xs text-gray-400 text-center mb-4">48時間 酒造りプロトコル（引込み→仲仕事→仕舞仕事）</p>
+
+<div class="max-w-lg mx-auto space-y-3">
+
+<!-- Start time setter -->
+<div class="bg-gray-900 rounded-xl p-4">
+  <label class="text-xs text-gray-400 block mb-1" for="start-time">引込み開始時刻</label>
+  <div class="flex gap-2">
+    <input id="start-time" type="datetime-local" class="flex-1 bg-gray-800 text-white rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-1 focus:ring-yellow-500" aria-label="引込み開始時刻">
+    <button onclick="setStartTime()" class="bg-yellow-700 hover:bg-yellow-600 text-white font-bold px-4 py-2 rounded-lg text-sm" aria-label="開始時刻を設定">設定</button>
+    <button onclick="startNow()" class="bg-gray-700 hover:bg-gray-600 text-white font-bold px-3 py-2 rounded-lg text-sm" aria-label="今すぐ開始">今</button>
+  </div>
+</div>
+
+<!-- Current stage display -->
+<div id="current-stage-card" class="bg-gray-900 rounded-xl p-4">
+  <div class="flex justify-between items-start mb-2">
+    <div>
+      <p class="text-xs text-gray-400">現在のステージ</p>
+      <p id="stage-name" class="text-xl font-bold text-yellow-300">-</p>
+    </div>
+    <div class="text-right">
+      <p class="text-xs text-gray-400">残り時間</p>
+      <p id="stage-remaining" class="text-2xl font-mono font-bold text-white" aria-live="polite">-</p>
+    </div>
+  </div>
+  <div class="flex justify-between text-sm">
+    <div>
+      <p class="text-xs text-gray-400">目標品温</p>
+      <p id="target-temp" class="text-orange-300 font-bold">-</p>
+    </div>
+    <div class="text-right">
+      <p class="text-xs text-gray-400">作業内容</p>
+      <p id="stage-action" class="text-gray-200 text-xs">-</p>
+    </div>
+  </div>
+</div>
+
+<!-- 48h Timeline -->
+<div class="bg-gray-900 rounded-xl p-4">
+  <p class="text-xs text-gray-400 mb-3">48時間タイムライン</p>
+  <div id="timeline" class="relative h-10 bg-gray-800 rounded-lg overflow-hidden mb-2">
+    <div id="progress-bar" class="absolute left-0 top-0 h-full bg-yellow-600 opacity-40 transition-all duration-1000" style="width:0%"></div>
+    <div id="timeline-stages" class="absolute inset-0 flex"></div>
+    <div id="time-cursor" class="absolute top-0 w-0.5 h-full bg-white opacity-80" style="left:0%"></div>
+  </div>
+  <div id="stage-labels" class="flex text-xs text-gray-500"></div>
+</div>
+
+<!-- All stages table -->
+<div class="bg-gray-900 rounded-xl p-4">
+  <p class="text-xs text-gray-400 mb-2">全ステージ一覧</p>
+  <div id="stages-list" class="space-y-2 text-sm"></div>
+</div>
+
+<!-- Temperature log -->
+<div class="bg-gray-900 rounded-xl p-4">
+  <p class="text-xs text-gray-400 mb-2">品温ログ（実測 vs 目標）</p>
+  <div class="flex gap-2 mb-2">
+    <input id="temp-input" type="number" placeholder="実測品温 (°C)" step="0.1" min="0" max="50" class="flex-1 bg-gray-800 text-white rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-1 focus:ring-yellow-500" aria-label="実測品温入力">
+    <button onclick="logTemp()" class="bg-yellow-700 hover:bg-yellow-600 text-white font-bold px-4 py-2 rounded-lg text-sm" aria-label="品温記録">記録</button>
+  </div>
+  <div id="temp-log" class="max-h-32 overflow-y-auto space-y-1 text-xs"></div>
+</div>
+
+</div>
+
+<script>
+const STAGES = [
+  { name:'引込み',      start:0,   end:8,   targetTemp:'33-35°C', action:'種麹を蒸米に散布。温度均一化。' },
+  { name:'床もみ',      start:8,   end:16,  targetTemp:'35-38°C', action:'麹菌が活着。品温上昇開始。定期攪拌。' },
+  { name:'切り返し',    start:16,  end:24,  targetTemp:'36-40°C', action:'菌糸が伸長。蓄熱対策。初切り返し。' },
+  { name:'仲仕事',      start:24,  end:32,  targetTemp:'38-42°C', action:'活発な糖化酵素産生。品温管理最重要。' },
+  { name:'仕舞仕事',    start:32,  end:40,  targetTemp:'38-42°C', action:'酵素産生ピーク。最終調整。' },
+  { name:'出麹・冷却',  start:40,  end:48,  targetTemp:'35°C以下', action:'麹を広げて冷却。品温35°C以下に。' },
+];
+
+const TOTAL_HOURS = 48;
+let startTimestamp = null;
+let tickInterval = null;
+let tempLog = [];
+
+function loadState() {
+  const saved = localStorage.getItem('koji-state');
+  if(saved){
+    const s = JSON.parse(saved);
+    startTimestamp = s.startTimestamp;
+    tempLog = s.tempLog || [];
+  }
+}
+function saveState() {
+  localStorage.setItem('koji-state', JSON.stringify({ startTimestamp, tempLog }));
+}
+
+function startNow() {
+  startTimestamp = Date.now();
+  document.getElementById('start-time').value = '';
+  saveState(); startTick();
+}
+
+function setStartTime() {
+  const val = document.getElementById('start-time').value;
+  if(!val) return;
+  startTimestamp = new Date(val).getTime();
+  saveState(); startTick();
+}
+
+function startTick() {
+  if(tickInterval) clearInterval(tickInterval);
+  renderAll();
+  tickInterval = setInterval(renderAll, 10000);
+}
+
+function getCurrentHour() {
+  if(!startTimestamp) return -1;
+  return (Date.now() - startTimestamp) / 3600000;
+}
+
+function getCurrentStage(h) {
+  if(h<0) return null;
+  for(const s of STAGES) if(h>=s.start && h<s.end) return s;
+  return STAGES[STAGES.length-1];
+}
+
+function formatDuration(hours) {
+  if(hours<0) return '-';
+  const h = Math.floor(hours);
+  const m = Math.floor((hours-h)*60);
+  return h+'h'+String(m).padStart(2,'0')+'m';
+}
+
+function renderAll() {
+  const h = getCurrentHour();
+  const stage = getCurrentStage(h);
+
+  // current stage card
+  if(startTimestamp && h<=TOTAL_HOURS) {
+    document.getElementById('stage-name').textContent = stage ? stage.name : '完了';
+    document.getElementById('target-temp').textContent = stage ? stage.targetTemp : '-';
+    document.getElementById('stage-action').textContent = stage ? stage.action : '麹完成！';
+    if(stage) {
+      const remaining = stage.end - h;
+      document.getElementById('stage-remaining').textContent = formatDuration(remaining);
+    } else {
+      document.getElementById('stage-remaining').textContent = '完了';
+    }
+  } else if(!startTimestamp) {
+    document.getElementById('stage-name').textContent = '未開始';
+    document.getElementById('stage-remaining').textContent = '-';
+  }
+
+  // progress bar
+  const pct = startTimestamp ? Math.min(100, (h/TOTAL_HOURS)*100) : 0;
+  document.getElementById('progress-bar').style.width = pct+'%';
+  document.getElementById('time-cursor').style.left = pct+'%';
+
+  // timeline stages
+  const tsContainer = document.getElementById('timeline-stages');
+  tsContainer.innerHTML='';
+  const labelsContainer = document.getElementById('stage-labels');
+  labelsContainer.innerHTML='';
+  STAGES.forEach(s=>{
+    const w = ((s.end-s.start)/TOTAL_HOURS)*100;
+    const isCurrent = stage && stage.name===s.name;
+    const div = document.createElement('div');
+    div.style.width=w+'%';
+    div.className = 'h-full border-r border-gray-700 ' + (isCurrent ? 'bg-yellow-700 opacity-60' : 'opacity-0');
+    tsContainer.appendChild(div);
+    const lbl = document.createElement('div');
+    lbl.style.width=w+'%';
+    lbl.className='text-center truncate text-xs '+(isCurrent?'text-yellow-300':'text-gray-600');
+    lbl.textContent=s.name;
+    labelsContainer.appendChild(lbl);
+  });
+
+  // stages list
+  const list = document.getElementById('stages-list');
+  list.innerHTML='';
+  STAGES.forEach(s=>{
+    const done = h>s.end;
+    const isCurrent = stage && stage.name===s.name;
+    const div=document.createElement('div');
+    div.className='flex items-center gap-2 p-2 rounded-lg '+(isCurrent?'bg-yellow-900':done?'bg-gray-800':'bg-gray-800 opacity-50');
+    const dot=document.createElement('div');
+    dot.className='w-3 h-3 rounded-full flex-shrink-0 '+(isCurrent?'bg-yellow-400':done?'bg-green-500':'bg-gray-600');
+    const info=document.createElement('div'); info.className='flex-1';
+    const header=document.createElement('div'); header.className='flex justify-between';
+    const nameSpan=document.createElement('span'); nameSpan.className='font-semibold';
+    nameSpan.textContent=s.name;
+    const timeSpan=document.createElement('span'); timeSpan.className='text-gray-400 text-xs';
+    timeSpan.textContent=s.start+'h〜'+s.end+'h';
+    const tempSpan=document.createElement('span'); tempSpan.className='text-orange-300 text-xs';
+    tempSpan.textContent=s.targetTemp;
+    header.appendChild(nameSpan); header.appendChild(timeSpan);
+    info.appendChild(header); info.appendChild(tempSpan);
+    div.appendChild(dot); div.appendChild(info);
+    list.appendChild(div);
+  });
+
+  renderTempLog();
+}
+
+function logTemp() {
+  const val = document.getElementById('temp-input').value;
+  if(!val) return;
+  const h = getCurrentHour();
+  const stage = getCurrentStage(h);
+  const entry = {
+    time: new Date().toLocaleTimeString('ja-JP', {hour:'2-digit',minute:'2-digit'}),
+    actual: parseFloat(val),
+    target: stage ? stage.targetTemp : '-',
+    stage: stage ? stage.name : '-',
+    elapsed: h>=0 ? formatDuration(h) : '-',
+  };
+  tempLog.unshift(entry);
+  if(tempLog.length>50) tempLog.pop();
+  saveState();
+  document.getElementById('temp-input').value='';
+  renderTempLog();
+}
+
+function renderTempLog() {
+  const container = document.getElementById('temp-log');
+  container.innerHTML='';
+  if(tempLog.length===0){
+    const p=document.createElement('p'); p.className='text-gray-600'; p.textContent='記録なし';
+    container.appendChild(p); return;
+  }
+  tempLog.forEach(e=>{
+    const div=document.createElement('div'); div.className='flex justify-between bg-gray-800 rounded px-2 py-1';
+    const left=document.createElement('span'); left.className='text-gray-400';
+    left.textContent=e.time+' ('+e.elapsed+') '+e.stage;
+    const right=document.createElement('span');
+    right.className='font-bold '+(e.actual>=38?'text-red-400':e.actual>=33?'text-green-400':'text-blue-400');
+    right.textContent=e.actual.toFixed(1)+'°C (目標:'+e.target+')';
+    div.appendChild(left); div.appendChild(right);
+    container.appendChild(div);
+  });
+}
+
+loadState();
+if(startTimestamp) startTick(); else renderAll();
+</script>
+</body>
+</html>
